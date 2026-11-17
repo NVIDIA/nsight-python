@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -350,12 +351,107 @@ def test_helper_detects_when_port_starts_and_stops_listening() -> None:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
 
-        assert not _compute_sanitizer_attach._port_is_listening(port)
+        assert not _compute_sanitizer_attach._port_is_listening(port, os.getpid())
 
         listener.listen()
-        assert _compute_sanitizer_attach._port_is_listening(port)
+        assert _compute_sanitizer_attach._port_is_listening(port, os.getpid())
 
-    assert not _compute_sanitizer_attach._port_is_listening(port)
+    assert not _compute_sanitizer_attach._port_is_listening(port, os.getpid())
+
+
+def test_helper_accepts_only_listener_owned_by_parent() -> None:
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as valid_listener,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as foreign_listener,
+    ):
+        valid_listener.bind(("127.0.0.1", 0))
+        valid_listener.listen()
+        valid_port = valid_listener.getsockname()[1]
+        foreign_listener.bind(("127.0.0.1", 0))
+        foreign_listener.listen()
+        foreign_port = foreign_listener.getsockname()[1]
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+            pass_fds=(foreign_listener.fileno(),),
+        )
+        try:
+            foreign_listener.close()
+            assert _compute_sanitizer_attach._port_is_listening(
+                foreign_port, process.pid
+            )
+            assert _compute_sanitizer_attach._port_is_listening(valid_port, os.getpid())
+            assert not _compute_sanitizer_attach._port_is_listening(
+                foreign_port, os.getpid()
+            )
+        finally:
+            process.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("table", ["tcp", "tcp6"])  # type: ignore[untyped-decorator, unused-ignore]
+def test_helper_matches_listener_inode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, table: str
+) -> None:
+    parent_pid = 123
+    descriptors = tmp_path / "proc" / str(parent_pid) / "fd"
+    descriptors.mkdir(parents=True)
+    descriptor = descriptors / "7"
+    descriptor.symlink_to("socket:[456]")
+    # A descriptor disappearing during inspection must be harmless.
+    (descriptors / "8").touch()
+    net = tmp_path / "proc" / "net"
+    net.mkdir()
+    address = "0100007F" if table == "tcp" else "0" * 32
+    listener = f"0: {address}:C738 00000000:0000 0A 0:0 00:0 0 1000 0 456"
+    table_path = net / table
+    table_path.write_text("header\nmalformed\n" + listener + "\n")
+    monkeypatch.setattr(
+        _compute_sanitizer_attach, "Path", lambda path: tmp_path / path.lstrip("/")
+    )
+
+    assert _compute_sanitizer_attach._port_is_listening(51000, parent_pid)
+    assert not _compute_sanitizer_attach._port_is_listening(51001, parent_pid)
+
+    descriptor.unlink()
+    descriptor.symlink_to("socket:[789]")
+    assert not _compute_sanitizer_attach._port_is_listening(51000, parent_pid)
+
+
+def test_helper_does_not_attach_when_descriptors_are_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "iterdir", MagicMock(side_effect=PermissionError))
+    assert not _compute_sanitizer_attach._port_is_listening(51000, os.getpid())
+
+
+def test_helper_does_not_attach_when_descriptor_links_are_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "readlink", MagicMock(side_effect=PermissionError))
+    assert not _compute_sanitizer_attach._port_is_listening(51000, os.getpid())
+
+
+def test_helper_checks_parent_ownership_before_exec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FrontendExecuted(Exception):
+        pass
+
+    command = ["/build/compute-sanitizer", "--mode", "attach", "--port", "51000"]
+    monkeypatch.setattr(sys, "argv", ["helper", "123", "51000", *command])
+    monkeypatch.setattr(_compute_sanitizer_attach, "_parent_is_alive", lambda pid: True)
+    ready = MagicMock(side_effect=[False, True])
+    execute = MagicMock(side_effect=FrontendExecuted)
+    monkeypatch.setattr(_compute_sanitizer_attach, "_port_is_listening", ready)
+    monkeypatch.setattr(_compute_sanitizer_attach, "_exec_frontend", execute)
+    monkeypatch.setattr(time, "sleep", MagicMock())
+
+    with pytest.raises(FrontendExecuted):
+        _compute_sanitizer_attach.main()
+
+    assert ready.call_count == 2
+    ready.assert_called_with(51000, 123)
+    execute.assert_called_once_with(command)
 
 
 def test_helper_recognizes_current_parent() -> None:
