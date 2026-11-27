@@ -420,15 +420,27 @@ def test_helper_matches_listener_inode(
 def test_helper_does_not_attach_when_descriptors_are_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(Path, "iterdir", MagicMock(side_effect=PermissionError))
-    assert not _compute_sanitizer_attach._port_is_listening(51000, os.getpid())
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        assert _compute_sanitizer_attach._port_is_listening(port, os.getpid())
+
+        monkeypatch.setattr(Path, "iterdir", MagicMock(side_effect=PermissionError))
+        assert not _compute_sanitizer_attach._port_is_listening(port, os.getpid())
 
 
 def test_helper_does_not_attach_when_descriptor_links_are_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(os, "readlink", MagicMock(side_effect=PermissionError))
-    assert not _compute_sanitizer_attach._port_is_listening(51000, os.getpid())
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        assert _compute_sanitizer_attach._port_is_listening(port, os.getpid())
+
+        monkeypatch.setattr(os, "readlink", MagicMock(side_effect=PermissionError))
+        assert not _compute_sanitizer_attach._port_is_listening(port, os.getpid())
 
 
 def test_helper_checks_parent_ownership_before_exec(
