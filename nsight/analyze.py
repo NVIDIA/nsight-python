@@ -121,7 +121,8 @@ def kernel(
 
     Where:
         - ``*args``: Original function arguments (when providing a single config)
-        - ``configs``: Optional iterable of configurations (overrides decorator-time configs)
+        - ``configs``: Optional iterable of configurations. Only allowed if no configs were
+          given at decoration time; providing both raises ``ProfilerException``
         - ``**kwargs``: Not supported yet. Passing keyword arguments raises
           ``ProfilerException``; pass the values positionally or via ``configs``
         - Returns ``ProfileResults`` object containing profiling data
@@ -165,7 +166,8 @@ def kernel(
             the remaining parameters must have default values, which will be used
             automatically.
 
-            If the configs are not provided at decoration time, they must be provided when calling the decorated function.
+            Configs must be provided either at decoration time or when calling the
+            decorated function, but not both; providing both raises ``ProfilerException``.
         runs:  Number of times each configuration should be executed. Must be >= 1.
         derive_metric:
             A function to transform the collected metrics.
