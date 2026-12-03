@@ -45,7 +45,7 @@ If your annotated region launches multiple kernels, you have two options:
 See the :func:`@nsight.analyze.kernel <nsight.analyze.kernel>` documentation for details on these parameters.
 
 **2. Kernel Analysis Decorator**  
-Use :func:`nsight.analyze.kernel` to annotate a benchmark function. Nsight Python will rerun this function one configuration at a time. You can provide configurations in two ways:
+Use :func:`nsight.analyze.kernel` to annotate a benchmark function. Nsight Python will rerun this function one configuration at a time. You can provide configurations in one of two ways (providing both raises an error):
 
 - **At decoration time** using the `configs` parameter.
 - **At function call time** by passing `configs` directly as an argument when invoking the decorated function.
