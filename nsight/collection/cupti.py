@@ -174,7 +174,7 @@ def init() -> None:
     global _subscriber, _previous_injection_path
 
     if os.name == "nt":
-        raise RuntimeError("cupti tool is not supported on Windows")
+        raise exceptions.ProfilerException("cupti tool is not supported on Windows")
 
     if not CUPTI_AVAILABLE:
         raise ImportError(CUPTI_UNAVAILABLE_MSG)
