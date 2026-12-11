@@ -10,7 +10,7 @@ This example shows how to compare different implementations using a custom metri
 New concepts:
 - Multiple `nsight.annotate()` blocks to profile different kernels
 - Using `@nsight.annotate()` as a function decorator (alternative to context manager)
-- Using the `metrics` parameter to collect a specific Nsight Compute metric (DRAM throughput instead of execution time)
+- Using the `metrics` parameter to collect a specific Nsight Compute metric (SM throughput instead of execution time)
 - Using `print_data=True` to print the collected dataframe to the terminal
 """
 
@@ -32,12 +32,12 @@ def einsum_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 )
 @nsight.analyze.kernel(
     runs=10,
-    # Collect DRAM throughput as percentage of peak instead of time
-    metrics=["dram__throughput.avg.pct_of_peak_sustained_elapsed"],
+    # Collect SM throughput as percentage of peak instead of time
+    metrics=["sm__throughput.avg.pct_of_peak_sustained_elapsed"],
 )
 def benchmark_matmul_throughput(n: int) -> None:
     """
-    Compare DRAM throughput of different matrix multiplication methods.
+    Compare SM throughput of different matrix multiplication methods.
 
     Note: All three methods call the same cuBLAS kernel, so throughput
     should be nearly identical. This example demonstrates how to use

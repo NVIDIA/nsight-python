@@ -155,7 +155,7 @@ def test_config_validation_errors(scenario_name: str) -> None:
     # Build kernel kwargs
     kernel_kwargs = {
         "runs": scenario.get("runs", 1),
-        "metrics": ["dram__bytes.sum.per_second"],
+        "metrics": ["sm__cycles_active.avg"],
         "replay_mode": "kernel",
         "clock_control": "none",
         "cache_control": "all",
@@ -209,7 +209,7 @@ def test_runtime_extraction_errors(scenario_name: str) -> None:
 
     kernel_kwargs = {
         "runs": 1,
-        "metrics": ["dram__bytes.sum.per_second"],
+        "metrics": ["sm__cycles_active.avg"],
         "configs": scenario["decorator_configs"],
         "replay_mode": "kernel",
         "clock_control": "none",
