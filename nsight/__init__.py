@@ -4,14 +4,17 @@
 import os
 from importlib.metadata import version
 
-from nsight import analyze, exceptions, experimental, sanitize
+from nsight import analyze, exceptions, experimental, profile, sanitize
 from nsight.annotation import annotate
 from nsight.collection import ncu
 from nsight.collection.compute_sanitizer import (
     ComputeSanitizerOptions,
     ComputeSanitizerTool,
 )
+from nsight.collection.kernel_profiling._ncu_results import NCUResults
+from nsight.collection.kernel_profiling.options import NCUOptions, ToolOptions
 from nsight.info_collector import CollectionScope, InfoCollector
+from nsight.results import KernelProfileResults
 from nsight.tools_manager import Tool, activate, deactivate, get_active_tool
 from nsight.utils import VerbosityLevel, col_panel, row_panel
 
@@ -35,7 +38,11 @@ __all__ = [
     "ComputeSanitizerOptions",
     "ComputeSanitizerTool",
     "InfoCollector",
+    "KernelProfileResults",
+    "NCUOptions",
+    "NCUResults",
     "Tool",
+    "ToolOptions",
     "VerbosityLevel",
     "activate",
     "analyze",
@@ -43,5 +50,6 @@ __all__ = [
     "deactivate",
     "experimental",
     "get_active_tool",
+    "profile",
     "sanitize",
 ]

@@ -24,6 +24,7 @@ import pandas as pd
 
 from nsight import _session, exceptions, extraction, info_collector, utils
 from nsight.collection import core
+from nsight.collection.kernel_profiling.options import _validate_options
 from nsight.exceptions import NCUErrorContext
 from nsight.utils import VerbosityLevel
 
@@ -286,12 +287,11 @@ def launch_ncu(
     """
     assert report_path.endswith(".ncu-rep")
 
-    if cache_control not in ("none", "all"):
-        raise ValueError("cache_control must be 'none', or 'all'")
-    if clock_control not in ("none", "base"):
-        raise ValueError("clock_control must be 'none', or 'base'")
-    if replay_mode not in ("kernel", "range"):
-        raise ValueError("replay_mode must be 'kernel', or 'range'")
+    _validate_options(
+        clock_control=clock_control,
+        cache_control=cache_control,
+        replay_mode=replay_mode,
+    )
 
     log_path = os.path.splitext(report_path)[0] + ".log"
 
@@ -349,6 +349,95 @@ def end_profiling() -> None:
         raise exceptions.ProfilerException(format_injection_error_message(rc, "end"))
 
 
+def _ensure_ncu_active() -> None:
+    """Load NCU before configuration generators can initialize CUDA."""
+    # Deferred import: nsight.tools_manager imports this module, so it
+    # cannot be imported at module level here.
+    from nsight.tools_manager import Tool, activate, get_active_tool
+
+    # Only set when the default NSPY_NCU_INIT_AT_IMPORT=1 activation failed
+    # during `import nsight`, which records the error rather than raising so
+    # that importing stays safe. This is where it finally surfaces.
+    if injection_load_error is not None:
+        raise injection_load_error
+
+    # Nothing is active under NSPY_NCU_INIT_AT_IMPORT=0, so load the
+    # injection now. Raises if the load fails.
+    if get_active_tool() is None:
+        activate(Tool.NCU)
+    elif get_active_tool() != Tool.NCU:
+        raise RuntimeError("This profiling session requires the NCU backend")
+
+
+class NCUSession:
+    """Start NCU in attach mode on entry and wait for it to finish on exit."""
+
+    def __init__(
+        self,
+        report_path: str,
+        *,
+        metrics: Sequence[str],
+        cache_control: Literal["none", "all"],
+        clock_control: Literal["none", "base"],
+        replay_mode: Literal["kernel", "range"],
+        verbosity: VerbosityLevel,
+    ) -> None:
+        self.report_path = report_path
+        self.log_path = os.path.splitext(report_path)[0] + ".log"
+        self.metrics = metrics
+        self.cache_control = cache_control
+        self.clock_control = clock_control
+        self.replay_mode = replay_mode
+        self.verbosity = verbosity
+        self.process: subprocess.Popen[Any] | None = None
+
+    def __enter__(self) -> "NCUSession":
+        _ensure_ncu_active()
+        begin_profiling()
+        try:
+            # Launch NVIDIA Nsight Compute
+            self.process, self.report_path, self.log_path = launch_ncu(
+                self.report_path,
+                self.metrics,
+                self.cache_control,
+                self.clock_control,
+                self.replay_mode,
+                self.verbosity,
+            )
+        except BaseException:
+            # __exit__ is not called if entry fails.
+            end_profiling()
+            raise
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> Literal[False]:
+        end_profiling()
+        if exc_type is not None:
+            return False
+        assert self.process is not None
+        return_code = self.process.wait()
+        if return_code != 0:
+            errors = utils.NCULogParser().get_logs(self.log_path, "ERROR")
+            context = NCUErrorContext(
+                errors=errors,
+                log_file_path=self.log_path,
+                metrics=self.metrics,
+            )
+            raise exceptions.ProfilerException(utils.format_ncu_error_message(context))
+        return False
+
+    def print_summary(self) -> None:
+        """Print the completion message and the report and log paths."""
+        if self.verbosity >= VerbosityLevel.INFO:
+            print("[NSIGHT-PYTHON] Profiling completed successfully !")
+            print(
+                f"[NSIGHT-PYTHON] Refer to {self.report_path} for the NVIDIA Nsight Compute CLI report"
+            )
+            print(
+                f"[NSIGHT-PYTHON] Refer to {self.log_path} for the NVIDIA Nsight Compute CLI logs"
+            )
+
+
 class NCUCollector(core.NsightCollector):
     """
     NCU collector for Nsight Python.
@@ -399,12 +488,11 @@ class NCUCollector(core.NsightCollector):
         cache_control: Literal["all", "none"] = "all",
         replay_mode: Literal["kernel", "range"] = "kernel",
     ):
-        if clock_control not in ("none", "base"):
-            raise ValueError("clock_control must be 'none', or 'base'")
-        if cache_control not in ("none", "all"):
-            raise ValueError("cache_control must be 'none', or 'all'")
-        if replay_mode not in ("kernel", "range"):
-            raise ValueError("replay_mode must be 'kernel', or 'range'")
+        _validate_options(
+            clock_control=clock_control,
+            cache_control=cache_control,
+            replay_mode=replay_mode,
+        )
 
         self.metrics = metrics
         self.ignore_kernel_list = ignore_kernel_list or []
@@ -459,20 +547,8 @@ class NCUCollector(core.NsightCollector):
             caller unchanged.
         """
 
-        # Only set when the default NSPY_NCU_INIT_AT_IMPORT=1 activation failed
-        # during `import nsight`, which records the error rather than raising so
-        # that importing stays safe. This is where it finally surfaces.
-        if injection_load_error is not None:
-            raise injection_load_error
-
-        # Deferred import: nsight.tools_manager imports this module, so it
-        # cannot be imported at module level here.
-        from nsight.tools_manager import Tool, activate, get_active_tool
-
-        # Nothing is active under NSPY_NCU_INIT_AT_IMPORT=0, so load the
-        # injection now. Raises if the load fails.
-        if get_active_tool() is None:
-            activate(Tool.NCU)
+        # Config generators may initialize CUDA while preparing inputs.
+        _ensure_ncu_active()
 
         # Materialize the configs
         configs_list = list(configs)
@@ -480,64 +556,39 @@ class NCUCollector(core.NsightCollector):
         tag = f"{func.__name__}-{func._nspy_run_id}"  # type: ignore[attr-defined]
         report_path = f"{settings.output_prefix}ncu-output-{tag}.ncu-rep"
 
-        begin_profiling()
-
+        session = NCUSession(
+            report_path=report_path,
+            metrics=self.metrics,
+            cache_control=self.cache_control,
+            clock_control=self.clock_control,
+            replay_mode=self.replay_mode,
+            verbosity=settings.verbosity,
+        )
         try:
-            # Launch NVIDIA Nsight Compute
-            ncu_process, report_path, log_path = launch_ncu(
-                report_path,
-                self.metrics,
-                self.cache_control,
-                self.clock_control,
-                self.replay_mode,
-                settings.verbosity,
-            )
+            with session:
+                if settings.verbosity >= VerbosityLevel.INFO:
+                    utils.print_header(
+                        f"Profiling {func.__name__}",
+                        f"{len(configs_list)} configurations, {settings.runs} runs each",
+                    )
 
-            if settings.verbosity >= VerbosityLevel.INFO:
-                utils.print_header(
-                    f"Profiling {func.__name__}",
-                    f"{len(configs_list)} configurations, {settings.runs} runs each",
+                collected_info_per_run = core.run_profile_session(
+                    func,
+                    configs_list,
+                    settings.runs,
+                    settings.verbosity,
+                    settings.thermal_mode,
+                    settings.thermal_wait,
+                    settings.thermal_cont,
+                    settings.thermal_timeout,
+                    settings.thermal_device,
+                    settings.info_collectors,
                 )
-
-            collected_info_per_run = core.run_profile_session(
-                func,
-                configs_list,
-                settings.runs,
-                settings.verbosity,
-                settings.thermal_mode,
-                settings.thermal_wait,
-                settings.thermal_cont,
-                settings.thermal_timeout,
-                settings.thermal_device,
-                settings.info_collectors,
-            )
         finally:
-            try:
-                end_profiling()
-            finally:
-                info_collector.set_annotation_collectors([], ())
-                info_collector.clear_annotation_data()
+            info_collector.set_annotation_collectors([], ())
+            info_collector.clear_annotation_data()
 
-        return_code = ncu_process.wait()
-        if return_code != 0:
-            log_parser = utils.NCULogParser()
-            error_logs = log_parser.get_logs(log_path, "ERROR")
-            error_context = NCUErrorContext(
-                errors=error_logs,
-                log_file_path=log_path,
-                metrics=self.metrics,
-            )
-            error_message = utils.format_ncu_error_message(error_context)
-            raise exceptions.ProfilerException(error_message)
-
-        if settings.verbosity >= VerbosityLevel.INFO:
-            print("[NSIGHT-PYTHON] Profiling completed successfully !")
-            print(
-                f"[NSIGHT-PYTHON] Refer to {report_path} for the NVIDIA Nsight Compute CLI report"
-            )
-            print(
-                f"[NSIGHT-PYTHON] Refer to {log_path} for the NVIDIA Nsight Compute CLI logs"
-            )
+        session.print_summary()
 
         # Numeric values collected per configuration, run, or annotation vary
         # across raw rows and are aggregated alongside profiling metrics.

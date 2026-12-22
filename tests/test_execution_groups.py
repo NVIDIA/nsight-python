@@ -91,23 +91,9 @@ def test_missing_annotation_keeps_run_index_aligned() -> None:
     assert kernels[0].values.tolist() == [9]
 
 
-def test_empty_or_fully_filtered_invocation_is_explicit() -> None:
-    with pytest.warns(RuntimeWarning, match="annotation 'public', config 1, run 0"):
-        df = extract({}, {"empty": _session.Invocation("public", 1, 0)})
-    assert df.Value.isna().all()
-    assert df["size"].tolist() == [20]
-
-
 def test_unknown_execution_rejected() -> None:
     with pytest.raises(RuntimeError, match="unknown annotation executions"):
         extract({"unexpected": [action(1)]}, {})
-
-
-def test_multiple_kernels_still_require_reducer() -> None:
-    with pytest.raises(RuntimeError, match="Supply combine_kernel_metrics"):
-        extract(
-            {"a": [action(1), action(2)]}, {"a": _session.Invocation("public", 0, 0)}
-        )
 
 
 def test_partial_failure_remains_missing() -> None:
@@ -120,13 +106,11 @@ def test_partial_failure_remains_missing() -> None:
 
 
 def test_session_identities_and_cleanup() -> None:
-    names: list[str] = []
-
     def collect() -> dict[str, _session.Invocation]:
         with _session.capture() as identities:
             for c in range(2):
                 with _session.run(c, 0):
-                    names.append(_session.marker_name("same [nspy:looks-internal]"))
+                    _session.marker_name("same [nspy:looks-internal]")
         return identities
 
     first = collect()
@@ -155,7 +139,6 @@ def test_session_identities_and_cleanup() -> None:
 
 
 def test_cupti_keeps_execution_labels() -> None:
-    # The same public annotation has distinct labels for each invocation.
     markers = [
         cupti._MarkerRecord(1, 0, True, "first"),
         cupti._MarkerRecord(1, 10, False, ""),
@@ -180,7 +163,6 @@ def test_cupti_keeps_execution_labels() -> None:
 
 
 def test_scalar_generator_configs_keep_values_aligned() -> None:
-    # Collectors materialize generators without normalizing each scalar.
     configs: Any = list(x for x in (10, 20))
     df = extraction.extract_df_from_data(
         {"a": [action(1)], "b": [action(2)]},
@@ -236,25 +218,11 @@ def test_worker_annotation_after_run_has_clear_error() -> None:
     assert "join worker threads" in errors[0]
 
 
-def test_session_context_keeps_profile_call_return_value() -> None:
-    # The execution mapping must not replace metadata returned by collection.
-    returned_info = [{"config_info": {"value": object()}}]
+def test_collector_context_preserves_return_value_and_covers_teardown() -> None:
+    value = object()
 
-    def profile_call() -> list[dict[str, Any]]:
-        with _session.run(0, 0):
-            _session.marker_name("kernel")
-        return returned_info
-
-    with _session.capture() as identities:
-        result = profile_call()
-    assert result is returned_info
-    assert list(identities.values()) == [_session.Invocation("kernel", 0, 0)]
-
-
-def test_collector_context_covers_post_run_teardown() -> None:
     @_session.capture()
     def collector() -> object:
-        value = object()
         with _session.run(0, 0):
             _session.marker_name("inside")
         assert list(_session.get_invocations().values()) == [
@@ -264,7 +232,7 @@ def test_collector_context_covers_post_run_teardown() -> None:
             _session.marker_name("during synchronization")
         return value
 
-    assert collector() is not None
+    assert collector() is value
     assert _session.marker_name("after collection") == "after collection"
 
 
@@ -296,7 +264,7 @@ def test_empty_config_does_not_inherit_another_gpus_metadata() -> None:
 
 
 def test_empty_sample_with_multiple_metrics() -> None:
-    with pytest.warns(RuntimeWarning, match="config 0, run 0"):
+    with pytest.warns(RuntimeWarning, match="annotation 'public', config 0, run 0"):
         df = extraction.extract_df_from_data(
             {},
             ["time", "other"],
@@ -309,10 +277,11 @@ def test_empty_sample_with_multiple_metrics() -> None:
         )
     assert df.Metric.tolist() == ["time", "other"]
     assert df.Value.isna().all()
+    assert df["size"].tolist() == [10, 10]
 
 
-def test_multiple_kernel_error_lists_sorted_unique_names() -> None:
-    with pytest.raises(RuntimeError) as error:
+def test_multiple_kernels_require_reducer_and_list_sorted_unique_names() -> None:
+    with pytest.raises(RuntimeError, match="Supply combine_kernel_metrics") as error:
         extract(
             {"a": [action(1, "z"), action(2, "a"), action(3, "z")]},
             {"a": _session.Invocation("public", 0, 0)},
@@ -416,11 +385,31 @@ def test_same_annotation_in_persistent_worker_threads_combines_per_run() -> None
     assert result.NumRuns.tolist() == [2]
 
 
-def test_duplicate_annotation_in_same_thread_is_still_rejected() -> None:
-    with _session.capture(), _session.run(0, 0):
-        _session.marker_name("same")
-        with pytest.raises(ValueError, match="already used in this run"):
+@pytest.mark.parametrize("track_runs", [False, True])  # type: ignore[untyped-decorator]
+def test_duplicate_annotations_rejected_until_the_next_step_or_run(
+    track_runs: bool,
+) -> None:
+    session = _session.acquire_collection(track_runs=track_runs)
+    try:
+        with _session.run(0, 0):
             _session.marker_name("same")
+            with pytest.raises(ValueError) as caught:
+                _session.marker_name("same")
+            if track_runs:
+                assert str(caught.value) == (
+                    "Annotation name 'same' has already been used in the current profiling scope. "
+                    "Each annotation must have a unique name within its thread and scope."
+                )
+            else:
+                assert "in this step on this thread" in str(caught.value)
+                assert "with prof.step(...):" in str(caught.value)
+                assert _session.finish_step(session) == frozenset({"same"})
+                assert _session.marker_name("same") == "same"
+        if track_runs:
+            with _session.run(0, 1):
+                _session.marker_name("same")
+    finally:
+        _session.release_collection(session)
 
 
 def test_in_memory_custom_info_keeps_skipped_run_alignment() -> None:
@@ -457,3 +446,32 @@ def test_in_memory_custom_info_keeps_skipped_run_alignment() -> None:
     )
     assert df["size"].tolist() == [20]
     assert df.run_value.tolist() == [3]
+
+
+def test_collection_release_requires_the_acquired_session() -> None:
+    assert not _session.is_collecting()
+    session = _session.acquire_collection()
+    lookalike = _session.Session({}, track_runs=False)
+    assert lookalike == session and lookalike is not session
+    try:
+        with pytest.raises(RuntimeError, match="not active"):
+            _session.release_collection(lookalike)
+        assert _session.is_collecting()
+        assert _session.get_invocations() is session.invocations
+        with pytest.raises(RuntimeError, match="Overlapping"):
+            _session.acquire_collection()
+    finally:
+        _session.release_collection(session)
+    assert not _session.is_collecting()
+
+    newer = _session.acquire_collection()
+    try:
+        with pytest.raises(RuntimeError, match="not active"):
+            _session.release_collection(session)
+        assert _session.is_collecting()
+        assert _session.get_invocations() is newer.invocations
+    finally:
+        _session.release_collection(newer)
+    with pytest.raises(RuntimeError, match="not active"):
+        _session.release_collection(newer)
+    assert not _session.is_collecting()

@@ -76,7 +76,7 @@ def clear_active_annotations() -> None:
 
 def is_active_annotation(name: str) -> bool:
     """
-    Check if an annotation name has been used in the current profiling run.
+    Check if this thread has used an annotation name in the current profiling scope.
 
     Args:
         name: The annotation name to check.
@@ -112,9 +112,10 @@ class annotate:
 
     Args:
         name: Name of the annotation to be used for profiling. Annotation names
-            must be unique per thread within a single profiling run. Different
-            threads may reuse a name; their kernels form one sample. Compute
-            Sanitizer permits reused names.
+            must be unique per thread within a decorator run or profiling step.
+            Names may be reused after a step boundary or in a later capture.
+            Different threads may reuse a name; their kernels form one sample
+            in decorator results. Compute Sanitizer also permits reused names.
         ignore_failures: Flag indicating whether to ignore
             failures in the annotate context. If set to ``True``, any exceptions
             raised within the context will be ignored, and the profiling will
@@ -126,9 +127,8 @@ class annotate:
     Raises:
         ValueError: If attempting to enter a nested annotation context, or if
             an annotation with the same name has already been used in this
-            thread and profiling run. Nested annotations are not supported;
-            profiling requires unique names to avoid incorrect results.
-            Compute Sanitizer permits reused names.
+            thread and decorator run or profiling step. Nested annotations are
+            unsupported. Compute Sanitizer permits reused names.
     Note:
         All annotations are created under the NVTX domain ``"nsight-python"``.
         This domain is used internally to filter and identify Nsight Python
@@ -154,9 +154,9 @@ class annotate:
             raise ImportError(CUDA_CORE_UNAVAILABLE_MSG)
 
     def __enter__(self) -> "annotate":
-        """Enter a range inside the current profiled function/config/run.
+        """Open an NVTX range and register its name with the active collection.
 
-        During collection, entering a range from a config/run info collector
+        During decorator collection, entering from a config/run info collector
         or after the profiled function returns raises immediately.
         """
         from nsight.tools_manager import Tool, get_active_tool
@@ -182,13 +182,11 @@ class annotate:
 
         # Check for duplicate annotation names
         if is_active_annotation(self.name):
-            raise ValueError(
-                f"Annotation name '{self.name}' has already been used in this profiling run. "
-                f"Each annotation must have a unique name."
-            )
+            raise ValueError(_session.duplicate_annotation_message(self.name))
 
         marker_name = _session.marker_name(self.name)
-        add_active_annotation(self.name)
+        if not _session.is_collecting():
+            add_active_annotation(self.name)
         _set_in_annotation(True)
         # Collect annotation-scope information
         info_collector.collect_for_annotation(self.name)

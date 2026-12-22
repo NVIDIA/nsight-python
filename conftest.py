@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import tempfile
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -65,3 +69,30 @@ def pytest_configure(config: pytest.Config) -> None:
 
     if tool_name is not None:
         nsight.activate(nsight.Tool(tool_name))
+
+
+@pytest.fixture  # type: ignore[untyped-decorator]
+def ncu_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> MagicMock:
+    from nsight.collection import ncu
+
+    runtime = MagicMock()
+    runtime.process.wait.return_value = 0
+    report = runtime.load_report.return_value
+    report.num_ranges.return_value = 1
+    report.range_by_idx.return_value.num_actions.return_value = 1
+    monkeypatch.setattr("ncu_report.load_report", runtime.load_report)
+    runtime.temp_directory.return_value = str(tmp_path)
+    # Observe settings passed to the session, while running its real lifecycle.
+    runtime.session = MagicMock(wraps=ncu.NCUSession)
+
+    def launch(report_path: str, *args: Any) -> tuple[Any, str, str]:
+        return runtime.process, report_path, str(Path(report_path).with_suffix(".log"))
+
+    runtime.launch.side_effect = launch
+    monkeypatch.setattr(ncu, "NCUSession", runtime.session)
+    monkeypatch.setattr(ncu, "_ensure_ncu_active", runtime.activate)
+    monkeypatch.setattr(ncu, "begin_profiling", runtime.begin)
+    monkeypatch.setattr(ncu, "end_profiling", runtime.end)
+    monkeypatch.setattr(ncu, "launch_ncu", runtime.launch)
+    monkeypatch.setattr(tempfile, "mkdtemp", runtime.temp_directory)
+    return runtime

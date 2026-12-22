@@ -3,8 +3,6 @@
 
 import contextlib
 import functools
-import os
-import tempfile
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Literal, Mapping, overload
@@ -16,7 +14,9 @@ from numpy.typing import NDArray
 
 import nsight.collection as collection
 import nsight.exceptions as exceptions
+import nsight.utils as utils
 import nsight.visualization as visualization
+from nsight.collection.kernel_profiling.options import _validate_options
 from nsight.info_collector import CollectionScope, InfoCollector
 from nsight.tools_manager import Tool, activate, get_active_tool
 from nsight.utils import VerbosityLevel
@@ -386,26 +386,18 @@ def kernel(
             ``annotation``-scope collectors are aggregated across runs into four
             columns ``<name>_Avg``, ``<name>_Std``, ``<name>_Min``, ``<name>_Max``.
     """
-    # Strip whitespace
-    metrics = [m.strip() for m in metrics]
+    metrics = utils._normalize_metric_names(metrics)
 
     # These are decorator parameters, so reject illegal values now rather than
     # when the decorated function is first called. Whether the active tool
     # supports a legal value is a separate check, made by the collector.
     if runs < 1:
         raise ValueError(f"runs must be >= 1, got {runs}")
-    if clock_control not in ("base", "none"):
-        raise ValueError(
-            f"Invalid clock_control {clock_control!r}. Expected 'base' or 'none'."
-        )
-    if cache_control not in ("all", "none"):
-        raise ValueError(
-            f"Invalid cache_control {cache_control!r}. Expected 'all' or 'none'."
-        )
-    if replay_mode not in ("kernel", "range"):
-        raise ValueError(
-            f"Invalid replay_mode {replay_mode!r}. Expected 'kernel' or 'range'."
-        )
+    _validate_options(
+        clock_control=clock_control,
+        cache_control=cache_control,
+        replay_mode=replay_mode,
+    )
 
     # Validate thermal parameters if both are provided
     if thermal_wait is not None and thermal_cont is not None:
@@ -420,12 +412,7 @@ def kernel(
     def _create_profiler() -> collection.core.NsightProfiler:
         """Helper to create the profiler with the given settings."""
         # Create the output paths needed for the ncu report, ncu logs and the CSVs
-        prefix = output_prefix
-        if prefix is None:
-            prefix = tempfile.mkdtemp(prefix="nspy_")
-            prefix = os.path.join(prefix, "")  # Adds a trailing path separator
-        else:
-            os.makedirs(os.path.dirname(prefix) or ".", exist_ok=True)
+        prefix = utils._prepare_output_prefix(output_prefix)
 
         # Normalize info_collectors: convert decorated functions to
         # (name, callback, scope) tuples with a canonical string scope.
