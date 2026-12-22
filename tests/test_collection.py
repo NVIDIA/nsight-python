@@ -6,8 +6,9 @@ import io
 import os
 import re
 import warnings
+from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
@@ -15,6 +16,7 @@ import pytest
 from nsight import (
     VerbosityLevel,
     _session,
+    analyze,
     collection,
     exceptions,
     extraction,
@@ -70,6 +72,216 @@ def test_launch_ncu_runs_with_ncu_available(
         "-o",
         "report.ncu-rep",
     ]
+
+
+@pytest.fixture  # type: ignore[untyped-decorator]
+def mocked_ncu_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[collection.ncu.NCUSession, MagicMock]:
+    runtime = MagicMock()
+    runtime.process.wait.return_value = 0
+    runtime.launch.return_value = (
+        runtime.process,
+        str(tmp_path / "captured.ncu-rep"),
+        str(tmp_path / "captured.log"),
+    )
+    monkeypatch.setattr(collection.ncu, "_ensure_ncu_active", runtime.activate)
+    monkeypatch.setattr(collection.ncu, "begin_profiling", runtime.begin)
+    monkeypatch.setattr(collection.ncu, "launch_ncu", runtime.launch)
+    monkeypatch.setattr(collection.ncu, "end_profiling", runtime.stop)
+    session = collection.ncu.NCUSession(
+        report_path=str(tmp_path / "requested.ncu-rep"),
+        metrics=["gpu__time_duration.sum"],
+        cache_control="all",
+        clock_control="none",
+        replay_mode="range",
+        verbosity=VerbosityLevel.SILENT,
+    )
+    return session, runtime
+
+
+def test_ncu_session_success(
+    mocked_ncu_session: tuple[collection.ncu.NCUSession, MagicMock],
+) -> None:
+    """Collect between start and stop, then wait for report finalization."""
+    session, runtime = mocked_ncu_session
+    requested_path = session.report_path
+
+    with session as entered:
+        assert entered is session
+        assert session.process is runtime.process
+        _, report_path, log_path = runtime.launch.return_value
+        assert session.report_path == report_path
+        assert session.log_path == log_path
+        runtime.workload()
+
+    assert runtime.mock_calls == [
+        call.activate(),
+        call.begin(),
+        call.launch(
+            requested_path,
+            ["gpu__time_duration.sum"],
+            "all",
+            "none",
+            "range",
+            VerbosityLevel.SILENT,
+        ),
+        call.workload(),
+        call.stop(),
+        call.process.wait(),
+    ]
+
+
+def test_ncu_session_launch_failure(
+    mocked_ncu_session: tuple[collection.ncu.NCUSession, MagicMock],
+) -> None:
+    """Stop profiling if NCU cannot start, without executing the workload."""
+    session, runtime = mocked_ncu_session
+    error = OSError("NCU launch failed")
+    runtime.launch.side_effect = error
+
+    with pytest.raises(OSError) as caught:
+        with session:
+            runtime.workload()
+
+    assert caught.value is error
+    runtime.begin.assert_called_once_with()
+    runtime.launch.assert_called_once()
+    runtime.stop.assert_called_once_with()
+    assert runtime.mock_calls[-1] == call.stop()
+    runtime.workload.assert_not_called()
+    assert session.process is None
+    assert runtime.process.mock_calls == []
+
+
+def test_ncu_session_workload_failure(
+    mocked_ncu_session: tuple[collection.ncu.NCUSession, MagicMock],
+) -> None:
+    """Stop profiling and propagate a workload failure without waiting for NCU."""
+    session, runtime = mocked_ncu_session
+    error = ValueError("workload failed")
+
+    with pytest.raises(ValueError) as caught:
+        with session:
+            raise error
+
+    assert caught.value is error
+    runtime.stop.assert_called_once_with()
+    assert runtime.process.mock_calls == []
+
+
+def test_ncu_session_child_failure(
+    mocked_ncu_session: tuple[collection.ncu.NCUSession, MagicMock],
+) -> None:
+    """Report an unsuccessful NCU exit with its log details."""
+    session, runtime = mocked_ncu_session
+    runtime.process.wait.return_value = 1
+
+    with pytest.raises(exceptions.ProfilerException) as caught:
+        with session:
+            Path(session.log_path).write_text("==ERROR== Device profiling failed\n")
+
+    runtime.stop.assert_called_once_with()
+    assert runtime.process.mock_calls == [call.wait()]
+    assert runtime.mock_calls[-2:] == [call.stop(), call.process.wait()]
+    assert "Device profiling failed" in str(caught.value)
+    assert session.log_path in str(caught.value)
+
+
+def test_collector_passes_settings_to_session(
+    mocked_ncu_session: tuple[collection.ncu.NCUSession, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Forward decorator settings through NCUCollector to the session."""
+    _, runtime = mocked_ncu_session
+    metric = "gpu__time_duration.sum"
+    monkeypatch.setattr(
+        extraction, "extract_df_from_report", MagicMock(return_value=None)
+    )
+    monkeypatch.setattr(analyze, "get_active_tool", lambda: None)
+
+    @analyze.kernel(
+        metrics=[f"  {metric}\t"],
+        clock_control="base",
+        cache_control="none",
+        replay_mode="range",
+        thermal_mode="off",
+        verbosity=VerbosityLevel.SILENT,
+        output_prefix=str(tmp_path / "legacy_"),
+    )
+    def workload() -> None:
+        pass
+
+    workload()
+
+    runtime.launch.assert_called_once_with(
+        str(tmp_path / "legacy_ncu-output-workload-0.ncu-rep"),
+        [metric],
+        "none",
+        "base",
+        "range",
+        VerbosityLevel.SILENT,
+    )
+
+
+@pytest.mark.parametrize(  # type: ignore[untyped-decorator]
+    ("metrics", "expected"),
+    [
+        (["  gpu__time_duration.sum\t"], ["gpu__time_duration.sum"]),
+        (
+            ("dram__bytes_read.sum", " gpu__time_duration.sum "),
+            ["dram__bytes_read.sum", "gpu__time_duration.sum"],
+        ),
+        ([], []),
+        ([" "], [""]),
+        (
+            ["gpu__time_duration.sum", " gpu__time_duration.sum "],
+            ["gpu__time_duration.sum", "gpu__time_duration.sum"],
+        ),
+    ],
+)
+def test_decorator_preserves_metric_normalization(
+    metrics: list[str] | tuple[str, ...],
+    expected: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep decorator normalization without introducing stricter rejection rules."""
+    monkeypatch.setattr(analyze, "get_active_tool", lambda: None)
+    original = tuple(metrics)
+    decorator = analyze.kernel(metrics=metrics, output_prefix=str(tmp_path / "legacy_"))
+    assert isinstance(decorator, collection.core.NsightProfiler)
+    collector = decorator._get_collector()
+    assert isinstance(collector, collection.ncu.NCUCollector)
+    assert collector.metrics == expected
+    assert tuple(metrics) == original
+    if isinstance(metrics, list):
+        metrics.clear()
+        assert collector.metrics == expected
+
+
+@pytest.mark.parametrize(  # type: ignore[untyped-decorator]
+    "prefix",
+    [None, "", "run_", os.path.join("nested", "run_"), os.path.join("nested", "")],
+)
+def test_prepare_output_prefix(
+    prefix: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+
+    prepared = utils._prepare_output_prefix(prefix)
+
+    if prefix is None:
+        directory = Path(prepared)
+        assert directory.is_dir() and directory.parent == tmp_path
+        assert directory.name.startswith("nspy_")
+        assert prepared.endswith(os.sep)
+        assert utils._prepare_output_prefix(None) != prepared
+    else:
+        assert prepared == prefix
+        assert Path(os.path.dirname(prepared) or ".").is_dir()
 
 
 # Optional: Add helpers if you want to cleanly test env vars or command strings

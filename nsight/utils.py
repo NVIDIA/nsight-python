@@ -7,6 +7,7 @@ import inspect
 import os
 import re
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import islice
@@ -36,6 +37,8 @@ except ImportError:
     launch = None
 
 NVTX_DOMAIN = "nsight-python"
+# Correlate steps without enabling NCU collection in annotations-only mode.
+NVTX_STEP_DOMAIN = "nspy-steps"
 
 # Launched in place of the real work when an annotation fails with
 # ignore_failures=True. Both tools recognize it by name and report the run as
@@ -76,6 +79,20 @@ class Colors:
     ENDC = "\033[0m"
     BOLD = "\033[1m"
     UNDERLINE = "\033[4m"
+
+
+def _normalize_metric_names(metrics: Sequence[str]) -> list[str]:
+    """Return metric names with surrounding whitespace removed, preserving order."""
+    return [metric.strip() for metric in metrics]
+
+
+def _prepare_output_prefix(output_prefix: str | None) -> str:
+    """Create the output directory and return the prefix for generated files."""
+    if output_prefix is None:
+        directory = tempfile.mkdtemp(prefix="nspy_")
+        return os.path.join(directory, "")  # Adds a trailing path separator.
+    os.makedirs(os.path.dirname(output_prefix) or ".", exist_ok=True)
+    return output_prefix
 
 
 def stdout_is_terminal() -> bool:
